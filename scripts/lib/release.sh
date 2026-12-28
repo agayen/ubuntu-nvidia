@@ -191,6 +191,8 @@ load_release() {
     return 1
   fi
 
+  # Read by the scripts that source this file (build-image.sh, the lint workflow).
+  # shellcheck disable=SC2034
   IMAGE_TAG_BASE="${UBUNTU_VERSION}${IMAGE_VARIANT:+-${IMAGE_VARIANT}}"
 }
 
