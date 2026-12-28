@@ -1,5 +1,6 @@
-# Allowlist: the build context contains exactly the one file the Dockerfile
-# COPYs. Everything else (raw scan image, base qcow2, seed ISO, firmware
-# vars, .git) stays out by construction.
+# Allowlist: the build context contains only the baked golden disks, of which the
+# Dockerfile COPYs exactly one (BuildKit transfers just the file a COPY names).
+# Everything else (raw scan image, base qcow2, seed ISO, firmware vars, .git) stays
+# out by construction.
 *
-!out/ubuntu-noble-golden.qcow2
+!out/ubuntu-*-golden.qcow2

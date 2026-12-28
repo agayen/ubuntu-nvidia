@@ -13,15 +13,72 @@ on:
       - ".dockerignore"
       - ".trivyignore"
       - "cloud-init/**"
+      - "releases/**"
       - "scripts/**"
       - ".github/workflows/build-and-publish.yml"
   workflow_dispatch:
     inputs:
+      release:
+        description: "Image to build: a version, codename or image name (26.04, 26.04-580, noble), or all"
+        required: false
+        default: all
+        type: string
       force_bake:
         description: "Force a fresh QEMU bake even on a cache hit"
         required: false
         default: false
         type: boolean
+      # Everything below builds a custom image: one release with some settings changed
+      # for this run only. It is published under its own <version>-<variant> tags and
+      # never moves the standard ones.
+      variant:
+        description: "Custom image name, e.g. runtime (tags become <version>-<variant>). Required with any override below"
+        required: false
+        default: ""
+        type: string
+      driver_version:
+        description: "Override: NVIDIA driver apt version, e.g. 620.70.06-1ubuntu1 (or a bare branch such as 580 with ubuntu-archive)"
+        required: false
+        default: ""
+        type: string
+      driver_source:
+        description: "Override: where the driver comes from (ubuntu-archive also has branches NVIDIA's repo lacks, e.g. 580 on 26.04)"
+        required: false
+        default: release default
+        type: choice
+        options:
+          - release default
+          - nvidia-repo
+          - ubuntu-archive
+      cuda_version:
+        description: "Override: CUDA release, e.g. 13.4"
+        required: false
+        default: ""
+        type: string
+      cuda_profile:
+        description: "Override: CUDA contents (dev = compiler and headers, runtime = libraries only, none = driver only)"
+        required: false
+        default: release default
+        type: choice
+        options:
+          - release default
+          - dev
+          - runtime
+          - none
+      container_toolkit:
+        description: "Override: install the NVIDIA Container Toolkit"
+        required: false
+        default: release default
+        type: choice
+        options:
+          - release default
+          - "true"
+          - "false"
+      disk_size:
+        description: "Override: virtual disk size, e.g. 50G"
+        required: false
+        default: ""
+        type: string
   schedule:
     # Weekly rescan so the published image is re-checked against new CVEs.
     # On a cache hit the last-baked qcow2 is scanned; an upstream respin
@@ -36,9 +93,123 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  releases:
+    # One build per releases/<name>.env file, so supporting another Ubuntu release, or a
+    # second image of one, means adding a file there and nothing in this workflow.
+    name: List images
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.matrix.outputs.matrix }}
+      variant: ${{ steps.matrix.outputs.variant }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build the release matrix
+        id: matrix
+        env:
+          # Only set on manual runs; pushes, tags and the schedule build every release.
+          ONLY_RELEASE: ${{ github.event.inputs.release }}
+          VARIANT: ${{ github.event.inputs.variant }}
+          OVERRIDES: >-
+            ${{ github.event.inputs.driver_version }}${{ github.event.inputs.cuda_version }}${{ github.event.inputs.disk_size }}${{
+            github.event.inputs.cuda_profile != 'release default' && github.event.inputs.cuda_profile || '' }}${{
+            github.event.inputs.driver_source != 'release default' && github.event.inputs.driver_source || '' }}${{
+            github.event.inputs.container_toolkit != 'release default' && github.event.inputs.container_toolkit || '' }}
+        run: |
+          set -euo pipefail
+          only="${ONLY_RELEASE:-all}"
+          # A custom image is one release with overrides, published under its own name.
+          if [ -n "${VARIANT:-}" ] && [[ ! "$VARIANT" =~ ^[a-z0-9][a-z0-9.-]{0,39}$ ]]; then
+            echo "variant must be lower-case letters, digits, dots and dashes (at most 40 characters)" >&2
+            exit 1
+          fi
+          if [ -n "${OVERRIDES:-}" ] && [ -z "${VARIANT:-}" ]; then
+            echo "Overrides need a variant name, so the custom image cannot replace a standard tag" >&2
+            exit 1
+          fi
+          if [ -n "${VARIANT:-}" ] && [ "$only" = "all" ]; then
+            echo "A custom image is built from one image definition: set release to a version, codename or image name" >&2
+            exit 1
+          fi
+          echo "variant=${VARIANT:-}" >> "$GITHUB_OUTPUT"
+          value() { sed -nE "s/^$2=(.*)\$/\1/p" "$1" | head -n 1; }
+          entries=()
+          tags=()
+          defaults=0
+          for file in releases/*.env; do
+            name="$(basename "$file" .env)"
+            codename="$(value "$file" UBUNTU_CODENAME)"
+            version="$(value "$file" UBUNTU_VERSION)"
+            variant="$(value "$file" IMAGE_VARIANT)"
+            default="$(value "$file" DEFAULT_RELEASE)"
+            if [ -z "$codename" ] || [ -z "$version" ]; then
+              echo "$file: UBUNTU_CODENAME and UBUNTU_VERSION must be set" >&2
+              exit 1
+            fi
+            # What the image is published as: <version>, or <version>-<variant> when an
+            # Ubuntu release has more than one image.
+            tag="${version}${variant:+-${variant}}"
+            for seen in ${tags[@]+"${tags[@]}"}; do
+              if [ "$seen" = "$tag" ]; then
+                echo "$file: another release file already publishes $tag; set a different IMAGE_VARIANT" >&2
+                exit 1
+              fi
+            done
+            tags+=("$tag")
+            if [ "$default" = "true" ]; then
+              defaults=$((defaults + 1))
+            fi
+            if [ "$only" != "all" ] && [ "$only" != "$name" ] && [ "$only" != "$tag" ] \
+              && [ "$only" != "${codename}${variant:+-${variant}}" ]; then
+              continue
+            fi
+            entries+=("$(jq -cn --arg name "$name" --arg codename "$codename" --arg version "$version" \
+              --arg variant "$variant" --arg tag "$tag" --arg default "$default" \
+              '{name: $name, codename: $codename, version: $version, variant: $variant, tag: $tag, default: ($default == "true")}')")
+          done
+          if [ "$defaults" -ne 1 ]; then
+            echo "Exactly one releases/*.env must set DEFAULT_RELEASE=true (found $defaults)" >&2
+            exit 1
+          fi
+          if [ "${#entries[@]}" -eq 0 ]; then
+            echo "No image matches '$only'; use a version, codename or file name from releases/*.env, or all" >&2
+            exit 1
+          fi
+          if [ -n "${VARIANT:-}" ]; then
+            custom="$(jq -r '.tag' <<< "${entries[0]}")-${VARIANT}"
+            for seen in "${tags[@]}"; do
+              if [ "$seen" = "$custom" ]; then
+                echo "variant '$VARIANT' would publish $custom, which is a standard image; pick another name" >&2
+                exit 1
+              fi
+            done
+          fi
+          matrix="$(printf '%s\n' "${entries[@]}" | jq -cs '{include: .}')"
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+          echo "$matrix" | jq .
+
   build-and-push:
+    name: Ubuntu ${{ matrix.tag }} (${{ matrix.name }})
+    needs: releases
     runs-on: ubuntu-latest
     timeout-minutes: 180
+    strategy:
+      # A CVE or bake failure in one release must not stop the other from publishing.
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.releases.outputs.matrix) }}
+    env:
+      # IMAGE is the image definition (releases/<name>.env); CODENAME is its Ubuntu
+      # release, which several images can share.
+      IMAGE: ${{ matrix.name }}
+      CODENAME: ${{ matrix.codename }}
+      # Empty for the standard images; the name of the custom image otherwise.
+      VARIANT: ${{ needs.releases.outputs.variant }}
+      GOLDEN_IMG: out/ubuntu-${{ matrix.name }}-golden.qcow2
+      SCAN_IMG: out/ubuntu-${{ matrix.name }}-scan.raw
     permissions:
       contents: read
       packages: write
@@ -80,7 +251,7 @@ jobs:
           UBUNTU_CLOUD_IMAGE_KEY_FPR: D2EB44626FDDC30B513D5BB71A5D6C4C7DB87C81
         run: |
           set -euo pipefail
-          base=https://cloud-images.ubuntu.com/noble/current
+          base="https://cloud-images.ubuntu.com/${CODENAME}/current"
           work="$(mktemp -d)"
           curl -fsSL --retry 5 --retry-connrefused --retry-delay 2 -o "$work/SHA256SUMS" "$base/SHA256SUMS"
           curl -fsSL --retry 5 --retry-connrefused --retry-delay 2 -o "$work/SHA256SUMS.gpg" "$base/SHA256SUMS.gpg"
@@ -107,9 +278,9 @@ jobs:
             exit 1
           fi
 
-          serial="$(awk '/noble-server-cloudimg-amd64\.img$/ {print $1; exit}' "$work/SHA256SUMS")"
+          serial="$(awk -v name="${CODENAME}-server-cloudimg-amd64.img" '$2 == name || $2 == ("*" name) {print $1; exit}' "$work/SHA256SUMS")"
           if [ -z "$serial" ]; then
-            echo "Could not resolve upstream amd64 image checksum" >&2
+            echo "Could not resolve upstream ${CODENAME} amd64 image checksum" >&2
             exit 1
           fi
           {
@@ -118,7 +289,7 @@ jobs:
             # bakes a fresh disk and pushes later in the week reuse that week's disk.
             echo "week=$(date -u +%G-%V)"
           } >> "$GITHUB_OUTPUT"
-          echo "Upstream noble amd64 serial (sha256): $serial (signature verified)"
+          echo "Upstream ${CODENAME} amd64 serial (sha256): $serial (signature verified)"
 
       - name: Restore baked golden qcow2 from cache
         id: cache_bake
@@ -128,23 +299,38 @@ jobs:
         # condition falls through to a fresh bake on tags. The key also carries
         # the ISO week, so the weekly schedule never rescans a stale disk: it
         # bakes fresh (picking up Ubuntu security updates) and seeds the cache
-        # that pushes later in the week reuse.
-        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        # that pushes later in the week reuse. Custom images are always baked fresh:
+        # their settings are not part of the key.
+        if: ${{ !startsWith(github.ref, 'refs/tags/') && needs.releases.outputs.variant == '' }}
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: out/ubuntu-noble-golden.qcow2
-          key: bake-${{ hashFiles('scripts/bake-image.sh', 'cloud-init/**') }}-${{ steps.serial.outputs.serial }}-${{ steps.serial.outputs.week }}
+          path: ${{ env.GOLDEN_IMG }}
+          key: bake-${{ matrix.name }}-${{ hashFiles('scripts/bake-image.sh', 'scripts/lib/**', 'cloud-init/**', format('releases/{0}.env', matrix.name)) }}-${{ steps.serial.outputs.serial }}-${{ steps.serial.outputs.week }}
 
       - name: Extract Docker metadata
         id: meta
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
           images: ${{ steps.prep.outputs.image_name }}
+          # Every image gets tags named after it (<tag> is <version>, or
+          # <version>-<variant>): <tag> tracks the default branch, <tag>-sha-<short> and
+          # <tag>-v* are the immutable ones.
+          # The default release (DEFAULT_RELEASE=true in its releases/*.env) also keeps
+          # the unprefixed tags that predate multi-release builds, so existing
+          # references to latest, main, sha-<short> and v* keep resolving to it.
+          # A custom image gets only the last two: <tag>-<custom name> and its sha tag.
+          # One more tag, <ubuntu version>-nvidia-<driver version>, is added in "Tag the attested
+          # image": the version is only known once the disk is baked.
           tags: |
-            type=ref,event=branch
-            type=raw,value=latest,enable={{is_default_branch}}
-            type=sha,format=short
-            type=ref,event=tag
+            type=raw,value=${{ matrix.tag }},enable=${{ env.VARIANT == '' && github.ref == 'refs/heads/main' }}
+            type=sha,format=short,prefix=${{ matrix.tag }}-sha-,enable=${{ env.VARIANT == '' }}
+            type=ref,event=tag,prefix=${{ matrix.tag }}-,enable=${{ env.VARIANT == '' }}
+            type=ref,event=branch,enable=${{ env.VARIANT == '' && matrix.default }}
+            type=raw,value=latest,enable=${{ env.VARIANT == '' && matrix.default && github.ref == 'refs/heads/main' }}
+            type=sha,format=short,enable=${{ env.VARIANT == '' && matrix.default }}
+            type=ref,event=tag,enable=${{ env.VARIANT == '' && matrix.default }}
+            type=raw,value=${{ matrix.tag }}-${{ env.VARIANT }},enable=${{ env.VARIANT != '' }}
+            type=sha,format=short,prefix=${{ matrix.tag }}-${{ env.VARIANT }}-sha-,enable=${{ env.VARIANT != '' }}
 
       - name: Install bake dependencies
         if: steps.cache_bake.outputs.cache-hit != 'true' || github.event.inputs.force_bake == 'true'
@@ -161,23 +347,31 @@ jobs:
         if: steps.cache_bake.outputs.cache-hit != 'true' || github.event.inputs.force_bake == 'true'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: out/ubuntu-noble-base.qcow2
-          key: noble-base-${{ steps.serial.outputs.serial }}
+          path: out/ubuntu-${{ matrix.codename }}-base.qcow2
+          key: ${{ matrix.codename }}-base-${{ steps.serial.outputs.serial }}
 
       - name: Bake golden qcow2 (KVM-accelerated)
         if: steps.cache_bake.outputs.cache-hit != 'true' || github.event.inputs.force_bake == 'true'
         env:
           BASE_IMG_SHA256: ${{ steps.serial.outputs.serial }}
-        run: ./scripts/bake-image.sh
+          # Per-run overrides from a manual custom build; empty means "use the release
+          # file" (scripts/lib/release.sh) or the script's default.
+          NVIDIA_DRIVER_SOURCE: ${{ github.event.inputs.driver_source != 'release default' && github.event.inputs.driver_source || '' }}
+          NVIDIA_DRIVER_VERSION: ${{ github.event.inputs.driver_version }}
+          CUDA_VERSION: ${{ github.event.inputs.cuda_version }}
+          CUDA_PROFILE: ${{ github.event.inputs.cuda_profile != 'release default' && github.event.inputs.cuda_profile || '' }}
+          CONTAINER_TOOLKIT: ${{ github.event.inputs.container_toolkit != 'release default' && github.event.inputs.container_toolkit || '' }}
+          DISK_SIZE: ${{ github.event.inputs.disk_size }}
+        run: ./scripts/bake-image.sh "$IMAGE"
 
       - name: Save baked golden qcow2 to cache
         # Tag builds never write the cache either — it is only ever populated
         # by main-branch runs.
-        if: steps.cache_bake.outputs.cache-hit != 'true' && !startsWith(github.ref, 'refs/tags/')
+        if: steps.cache_bake.outputs.cache-hit != 'true' && !startsWith(github.ref, 'refs/tags/') && needs.releases.outputs.variant == ''
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: out/ubuntu-noble-golden.qcow2
-          key: bake-${{ hashFiles('scripts/bake-image.sh', 'cloud-init/**') }}-${{ steps.serial.outputs.serial }}-${{ steps.serial.outputs.week }}
+          path: ${{ env.GOLDEN_IMG }}
+          key: bake-${{ matrix.name }}-${{ hashFiles('scripts/bake-image.sh', 'scripts/lib/**', 'cloud-init/**', format('releases/{0}.env', matrix.name)) }}-${{ steps.serial.outputs.serial }}-${{ steps.serial.outputs.week }}
 
       - name: Prepare raw disk image for scanning
         run: |
@@ -186,15 +380,15 @@ jobs:
           # disk image (sparse) whose sector 0 is the real GPT protective MBR.
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends qemu-utils
-          qemu-img convert -O raw out/ubuntu-noble-golden.qcow2 out/ubuntu-noble-scan.raw
-          ls -lh out/ubuntu-noble-scan.raw
+          qemu-img convert -O raw "$GOLDEN_IMG" "$SCAN_IMG"
+          ls -lh "$SCAN_IMG"
           df -h .
 
       - name: Vulnerability gate on the baked disk
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           scan-type: vm
-          scan-ref: out/ubuntu-noble-scan.raw
+          scan-ref: ${{ env.SCAN_IMG }}
           scanners: vuln
           exit-code: "1"
           severity: CRITICAL,HIGH
@@ -205,7 +399,7 @@ jobs:
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           scan-type: vm
-          scan-ref: out/ubuntu-noble-scan.raw
+          scan-ref: ${{ env.SCAN_IMG }}
           # Inventory only: with --format cyclonedx Trivy omits vulnerability data
           # unless scanners=vuln is set. Embedding it bloated the SBOM past the
           # 16 MiB attestation limit (mostly unfixed kernel CVEs repeated per
@@ -230,11 +424,54 @@ jobs:
             exit 1
           fi
 
+      - name: Read the baked NVIDIA driver version
+        id: driver
+        env:
+          IMAGE_REPO: ${{ steps.prep.outputs.image_name }}
+          UBUNTU_VERSION: ${{ matrix.version }}
+          IMAGE_VARIANT: ${{ matrix.variant }}
+          PINNED_OVERRIDE: ${{ github.event.inputs.driver_version }}
+          # Like the <tag> tag itself: moved by default-branch builds and by custom images.
+          MOVING: ${{ env.VARIANT != '' || github.ref == 'refs/heads/main' }}
+        run: |
+          set -euo pipefail
+          # The SBOM lists what is really on the disk, which also covers images whose
+          # driver is not pinned to an exact version and disks restored from the cache.
+          # 1:580.196.07-0ubuntu0.26.04.1 -> 580.196.07
+          version="$(jq -r '[.components[]? | select((.name // "") | test("^libnvidia-compute(-[0-9]+)?$")) | .version // empty] | first // empty' sbom.cdx.json)"
+          version="${version#*:}"
+          version="${version%%-*}"
+          if [[ ! "$version" =~ ^[0-9]+(\.[0-9]+)+$ ]]; then
+            # Fall back to the pin when it names an exact build.
+            version="${PINNED_OVERRIDE:-$(sed -nE 's/^NVIDIA_DRIVER_VERSION=(.*)$/\1/p' "releases/${IMAGE}.env" | head -n 1)}"
+            version="${version%%-*}"
+          fi
+          tag=""
+          if [[ ! "$version" =~ ^[0-9]+(\.[0-9]+)+$ ]]; then
+            echo "::warning::Could not determine the baked NVIDIA driver version; the -nvidia-<version> tag is skipped"
+            version=""
+          elif [ "$MOVING" = "true" ]; then
+            # <ubuntu version>-nvidia-<driver>. An image variant that only names the
+            # driver branch (580 in 26.04-580) is left out, since the driver version
+            # already says it: 26.04-nvidia-580.196.07. Any other variant is kept, so
+            # two images of one Ubuntu release with the same driver cannot collide.
+            base="$UBUNTU_VERSION"
+            if [ -n "$IMAGE_VARIANT" ] && [ "$IMAGE_VARIANT" != "${version%%.*}" ]; then
+              base="${base}-${IMAGE_VARIANT}"
+            fi
+            tag="${IMAGE_REPO}:${base}${VARIANT:+-${VARIANT}}-nvidia-${version}"
+          fi
+          {
+            echo "version=$version"
+            echo "tag=$tag"
+          } >> "$GITHUB_OUTPUT"
+          echo "Baked NVIDIA driver: ${version:-unknown}; driver tag: ${tag:-none}"
+
       - name: Remove raw scan image
         # The raw copy is tens of GiB on disk; drop it before the image build
         # needs the space. .dockerignore keeps it out of the build context.
         run: |
-          rm -f out/ubuntu-noble-scan.raw
+          rm -f "$SCAN_IMG"
           df -h .
 
       - name: Set up Docker Buildx
@@ -246,6 +483,8 @@ jobs:
         with:
           context: .
           file: ./Dockerfile
+          build-args: |
+            IMAGE_NAME=${{ matrix.name }}
           # Push by digest only. The human-readable tags are applied after both
           # attestations exist, so no tag ever points at an unattested image.
           # provenance stays off: buildx's own attestation would wrap the single
@@ -275,6 +514,8 @@ jobs:
           IMAGE: ${{ steps.prep.outputs.image_name }}
           DIGEST: ${{ steps.build.outputs.digest }}
           TAGS: ${{ steps.meta.outputs.tags }}
+          # <ubuntu version>-nvidia-<driver version>, e.g. 26.04-nvidia-620.70.10 (may be empty).
+          DRIVER_TAG: ${{ steps.driver.outputs.tag }}
         run: |
           set -euo pipefail
           tags=()
@@ -282,7 +523,7 @@ jobs:
             if [ -n "$tag" ]; then
               tags+=("$tag")
             fi
-          done <<< "$TAGS"
+          done <<< "${TAGS}"$'\n'"${DRIVER_TAG}"
           args=()
           for tag in "${tags[@]}"; do
             args+=(--tag "$tag")
@@ -304,21 +545,23 @@ jobs:
         run: |
           set -euo pipefail
           {
-            echo "## containerDisk build"
+            echo "## containerDisk build: Ubuntu ${{ matrix.tag }} (${IMAGE})${VARIANT:+, custom image \"${VARIANT}\"}"
             echo ""
             if [ "${{ steps.cache_bake.outputs.cache-hit }}" = "true" ] && [ "${{ github.event.inputs.force_bake }}" != "true" ]; then
               echo "- **Bake cache:** hit (QEMU bake skipped)"
             else
               echo "- **Bake cache:** miss (fresh QEMU bake)"
             fi
-            if [ -f out/ubuntu-noble-golden.qcow2 ]; then
-              echo "- **Golden qcow2 size:** $(du -h out/ubuntu-noble-golden.qcow2 | cut -f1)"
+            if [ -f "$GOLDEN_IMG" ]; then
+              echo "- **Golden qcow2 size:** $(du -h "$GOLDEN_IMG" | cut -f1)"
             fi
+            echo "- **NVIDIA driver:** ${{ steps.driver.outputs.version }}"
             echo "- **Image digest:** ${{ steps.build.outputs.digest }}"
             echo ""
             echo "### Tags (applied only after both attestations)"
             echo '```'
             echo "${{ steps.meta.outputs.tags }}"
+            echo "${{ steps.driver.outputs.tag }}"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
@@ -329,13 +572,14 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          IMAGE_TAG: ${{ matrix.tag }}
         run: |
           set -euo pipefail
-          title="Scheduled publish failed"
+          title="Scheduled publish failed (Ubuntu ${IMAGE_TAG})"
           existing="$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --search "\"$title\" in:title" --json number --jq '.[0].number // empty')"
           if [ -n "$existing" ]; then
             gh issue comment "$existing" --repo "$GITHUB_REPOSITORY" --body "Still failing: $RUN_URL"
           else
-            body="$(printf 'The weekly scheduled build failed and nothing was published.\n\nRun: %s\n\nUsual causes: a fixable CVE in the freshly baked disk (wait for the upstream fix or add a scoped, expiring exception to .trivyignore), a driver behind the freshness check, or an attestation failure.' "$RUN_URL")"
+            body="$(printf 'The weekly scheduled build of the Ubuntu %s image failed and it was not published.\n\nRun: %s\n\nUsual causes: a fixable CVE in the freshly baked disk (wait for the upstream fix or add a scoped, expiring exception to .trivyignore), a driver behind the freshness check, or an attestation failure.' "$IMAGE_TAG" "$RUN_URL")"
             gh issue create --repo "$GITHUB_REPOSITORY" --title "$title" --body "$body"
           fi

@@ -5,7 +5,18 @@ package_upgrade: false
 bootcmd:
   - [ bash, -lc, "systemctl mask --now fwupd-refresh.service fwupd-refresh.timer fwupd.service || true" ]
 
+# This file is a template: scripts/bake-image.sh renders it per Ubuntu release (see
+# render_cloud_init in scripts/lib/release.sh) before it goes onto the seed ISO.
 write_files:
+  # What this image was baked from. The placeholder line below is replaced with the
+  # KEY=value lines of releases/<codename>.env; the bootstrap script sources the file
+  # (with any per-build overrides applied); the bootstrap script sources the file and it
+  # stays in the image as a record of what was baked.
+  - path: /etc/containerdisk-release
+    permissions: "0644"
+    content: |
+      @@RELEASE_ENV@@
+
   - path: /usr/local/sbin/bootstrap-nvidia.sh
     permissions: "0755"
     content: |
@@ -13,38 +24,115 @@ write_files:
       set -euxo pipefail
       export DEBIAN_FRONTEND=noninteractive
 
-      NVIDIA_DRIVER_BRANCH=580
-      # NVIDIA's Ubuntu 24.04 repo publishes this driver as 580.178.04-1ubuntu1: the fixed
-      # version from NVIDIA's September 2026 GPU display driver security bulletin (note the
-      # -1ubuntu1 packaging suffix, older builds used -0ubuntu1). The Trivy gate does not
-      # see NVIDIA driver CVEs at all, so the weekly driver-freshness workflow fails when
-      # the repo carries a newer 580.x build than this pin.
-      NVIDIA_DRIVER_VERSION=580.178.04-1ubuntu1
-      NVIDIA_HEADLESS_PACKAGE="nvidia-headless-${NVIDIA_DRIVER_BRANCH}"
-      NVIDIA_UTILS_PACKAGE="nvidia-utils-${NVIDIA_DRIVER_BRANCH}"
+      # UBUNTU_CODENAME, NVIDIA_REPO_DISTRO, NVIDIA_REPO_KEY, NVIDIA_DRIVER_SOURCE,
+      # NVIDIA_PACKAGING, NVIDIA_DRIVER_VERSION, CUDA_VERSION, CUDA_PROFILE and
+      # CONTAINER_TOOLKIT for the image being baked (releases/<name>.env in the repository
+      # plus any overrides).
+      # shellcheck source=/dev/null
+      . /etc/containerdisk-release
+      # 580 for 580.178.04-1ubuntu1, and for a bare 580.
+      NVIDIA_DRIVER_BRANCH="${NVIDIA_DRIVER_VERSION%%.*}"
+      B="${NVIDIA_DRIVER_BRANCH}"
 
-      # CUDA 13.0 runtime libraries plus the parts of the dev toolkit that do not drag in
-      # Nsight Compute/Systems. The cuda-toolkit-13-0 metapackage pulls cuda-tools ->
+      # Driver packages, the package name patterns the apt pin below covers, and what it
+      # pins them to: normally exactly NVIDIA_DRIVER_VERSION.
+      NVIDIA_PIN="version ${NVIDIA_DRIVER_VERSION}"
+      NVIDIA_VERSION_SPEC="=${NVIDIA_DRIVER_VERSION}"
+      case "${NVIDIA_DRIVER_SOURCE}:${NVIDIA_PACKAGING}" in
+        ubuntu-archive:*)
+          # Ubuntu's own driver packages (restricted component, already enabled in the
+          # cloud image). Always branch-suffixed, built for this release's kernels, and
+          # available for branches NVIDIA's repo for the release does not carry. The pin
+          # is on the origin, so a build of the same branch in NVIDIA's repo (configured
+          # below for CUDA) can never win, whatever its version.
+          NVIDIA_DRIVER_PACKAGES=("nvidia-dkms-${B}" "nvidia-utils-${B}" "nvidia-headless-${B}")
+          NVIDIA_PIN_PACKAGES="nvidia-*-${B} libnvidia-*-${B} nvidia-firmware-${B}-* xserver-xorg-video-nvidia-${B}"
+          NVIDIA_PIN="release o=Ubuntu"
+          if [ "${NVIDIA_DRIVER_VERSION}" = "${B}" ]; then
+            # Bare branch (for one-off builds): the newest build in the archive at bake
+            # time, whatever it is.
+            NVIDIA_VERSION_SPEC=""
+          fi
+          ;;
+        nvidia-repo:branch-suffixed)
+          # NVIDIA's Ubuntu 22.04 and 24.04 repos: every driver package carries the
+          # branch (nvidia-dkms-580).
+          NVIDIA_DRIVER_PACKAGES=(
+            "nvidia-firmware-${B}" "nvidia-dkms-${B}" "nvidia-kernel-common-${B}"
+            "nvidia-kernel-source-${B}" "libnvidia-compute-${B}" "libnvidia-common-${B}"
+            "libnvidia-extra-${B}" "libnvidia-gpucomp-${B}" "libnvidia-cfg1-${B}"
+            "nvidia-utils-${B}" "nvidia-headless-${B}"
+          )
+          NVIDIA_PIN_PACKAGES="nvidia-driver-${B} nvidia-headless-${B} nvidia-headless-no-dkms-${B} nvidia-dkms-${B} nvidia-kernel-common-${B} nvidia-kernel-source-${B} nvidia-utils-${B} libnvidia-compute-${B} libnvidia-common-${B} libnvidia-extra-${B} libnvidia-cfg1-${B} libnvidia-gl-${B} libnvidia-fbc1-${B} libnvidia-encode-${B} libnvidia-decode-${B} libnvidia-gpucomp-${B} xserver-xorg-video-nvidia-${B}"
+          ;;
+        nvidia-repo:unified)
+          # NVIDIA's Ubuntu 26.04 repo: one unsuffixed package set for every branch, and the kernel
+          # module is always the open GPU kernel module (nvidia-dkms-open). There is no
+          # nvidia-utils package; libnvidia-compute ships /usr/bin/nvidia-smi itself
+          # (and the bake checks for it before the image is sealed).
+          # The pin is a glob because the dependencies are unsuffixed too: it only ever
+          # applies to packages that have a build at exactly NVIDIA_DRIVER_VERSION, so
+          # nvidia-container-toolkit and friends are not affected.
+          NVIDIA_DRIVER_PACKAGES=(
+            nvidia-firmware nvidia-dkms-open nvidia-kernel-common libnvidia-compute
+            nvidia-headless-no-dkms-open nvidia-headless-open
+          )
+          NVIDIA_PIN_PACKAGES="nvidia-* libnvidia-* xserver-xorg-video-nvidia"
+          ;;
+        *)
+          echo "FATAL: unknown driver source/packaging '${NVIDIA_DRIVER_SOURCE}:${NVIDIA_PACKAGING}'"
+          exit 1
+          ;;
+      esac
+
+      # CUDA runtime libraries plus the parts of the dev toolkit that do not drag in
+      # Nsight Compute/Systems. The cuda-toolkit-X-Y metapackage pulls cuda-tools ->
       # cuda-visual-tools -> Nsight, whose bundled Go binaries (nic_sampler plugins) carry
       # Go stdlib CVEs that only an NVIDIA rebuild can fix. None of these packages depend
       # on cuda-drivers, so they cannot fight the exact driver pin; libcuda.so still comes
-      # from libnvidia-compute-580.
-      CUDA_RUNTIME_PACKAGE="cuda-libraries-13-0"
+      # from the driver's libnvidia-compute package.
+      CUDA_PKG_VERSION="${CUDA_VERSION//./-}"
+      CUDA_HOME="/usr/local/cuda-${CUDA_VERSION}"
+      CUDA_RUNTIME_PACKAGE="cuda-libraries-${CUDA_PKG_VERSION}"
       CUDA_DEV_PACKAGES=(
-        cuda-compiler-13-0
-        cuda-libraries-dev-13-0
-        cuda-command-line-tools-13-0
-        cuda-nvml-dev-13-0
+        "cuda-compiler-${CUDA_PKG_VERSION}"
+        "cuda-libraries-dev-${CUDA_PKG_VERSION}"
+        "cuda-command-line-tools-${CUDA_PKG_VERSION}"
+        "cuda-nvml-dev-${CUDA_PKG_VERSION}"
       )
 
-      # Kernel metapackages the noble cloud image may ship. They pull the newest noble
-      # kernel in during dist-upgrade and are purged right after, so nothing later in the
+      # Kernel metapackages the Ubuntu cloud image may ship. They pull the newest
+      # kernel of the release in during dist-upgrade and are purged right after, so nothing later in the
       # bake (or a consumer VM's unattended-upgrades) can pull a kernel that lacks the
       # NVIDIA module.
       KERNEL_META_CANDIDATES=(
         linux-virtual linux-image-virtual linux-headers-virtual linux-modules-extra-virtual
         linux-generic linux-image-generic linux-headers-generic linux-modules-extra-generic
       )
+
+      # The host cannot see this script's exit status, only the VM's serial console and
+      # whether the VM powered off. So the result is written to the console (directly,
+      # whatever systemd does with this script's own output) and a failed bootstrap
+      # powers the VM off as well: scripts/bake-image.sh then fails the bake at once
+      # instead of waiting for a VM that would otherwise idle until the CI job times out.
+      bake_result() {
+        local console
+        for console in /dev/ttyS0 /dev/console; do
+          if [ -w "${console}" ]; then
+            echo "CONTAINERDISK_BAKE_RESULT=$1" > "${console}" || true
+          fi
+        done
+      }
+      on_exit() {
+        local status=$?
+        if [ "${status}" -ne 0 ]; then
+          echo "FATAL: bootstrap failed with exit status ${status}"
+          bake_result "failed"
+          sync
+          poweroff
+        fi
+      }
+      trap on_exit EXIT
 
       retry() {
         for i in 1 2 3 4 5; do
@@ -75,7 +163,7 @@ write_files:
       retry apt-get install -y --no-install-recommends ca-certificates curl gnupg
 
       # Apply every Ubuntu security/updates fix that landed after the cloud image was
-      # respun, including the newest noble kernel: the kernel metapackages are still
+      # respun, including the release's newest kernel: the kernel metapackages are still
       # installed at this point, so dist-upgrade pulls the current linux-image-virtual
       # kernel (and its headers) in next to the kernel the cloud image booted. Phased
       # updates are included because the vulnerability gate knows nothing about phasing.
@@ -118,51 +206,49 @@ write_files:
         apt-get purge -y ${OTHER_HEADERS}
       fi
 
-      install -m 0755 -d /usr/share/keyrings
-      curl -fsSL --retry 5 --retry-connrefused --retry-delay 2 https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/3bf863cc.pub \
-        | gpg --dearmor -o /usr/share/keyrings/nvidia-cuda-archive-keyring.gpg
-      cat >/etc/apt/sources.list.d/nvidia-cuda.list <<'EOF'
-      deb [signed-by=/usr/share/keyrings/nvidia-cuda-archive-keyring.gpg] https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/ /
+      # NVIDIA's apt repo serves the driver (nvidia-repo source) and CUDA; an image that
+      # takes neither from it does not get the repo at all.
+      if [ "${NVIDIA_DRIVER_SOURCE}" = "nvidia-repo" ] || [ "${CUDA_PROFILE}" != "none" ]; then
+        install -m 0755 -d /usr/share/keyrings
+        curl -fsSL --retry 5 --retry-connrefused --retry-delay 2 "https://developer.download.nvidia.com/compute/cuda/repos/${NVIDIA_REPO_DISTRO}/x86_64/${NVIDIA_REPO_KEY}" \
+          | gpg --dearmor -o /usr/share/keyrings/nvidia-cuda-archive-keyring.gpg
+        cat >/etc/apt/sources.list.d/nvidia-cuda.list <<EOF
+      deb [signed-by=/usr/share/keyrings/nvidia-cuda-archive-keyring.gpg] https://developer.download.nvidia.com/compute/cuda/repos/${NVIDIA_REPO_DISTRO}/x86_64/ /
       EOF
+      fi
 
-      cat >/etc/apt/preferences.d/nvidia-580-pin <<EOF
-      Package: nvidia-driver-${NVIDIA_DRIVER_BRANCH} nvidia-headless-${NVIDIA_DRIVER_BRANCH} nvidia-headless-no-dkms-${NVIDIA_DRIVER_BRANCH} nvidia-dkms-${NVIDIA_DRIVER_BRANCH} nvidia-kernel-common-${NVIDIA_DRIVER_BRANCH} nvidia-kernel-source-${NVIDIA_DRIVER_BRANCH} nvidia-utils-${NVIDIA_DRIVER_BRANCH} libnvidia-compute-${NVIDIA_DRIVER_BRANCH} libnvidia-common-${NVIDIA_DRIVER_BRANCH} libnvidia-extra-${NVIDIA_DRIVER_BRANCH} libnvidia-cfg1-${NVIDIA_DRIVER_BRANCH} libnvidia-gl-${NVIDIA_DRIVER_BRANCH} libnvidia-fbc1-${NVIDIA_DRIVER_BRANCH} libnvidia-encode-${NVIDIA_DRIVER_BRANCH} libnvidia-decode-${NVIDIA_DRIVER_BRANCH} libnvidia-gpucomp-${NVIDIA_DRIVER_BRANCH} xserver-xorg-video-nvidia-${NVIDIA_DRIVER_BRANCH}
-      Pin: version ${NVIDIA_DRIVER_VERSION}
+      cat >"/etc/apt/preferences.d/nvidia-${NVIDIA_DRIVER_BRANCH}-pin" <<EOF
+      Package: ${NVIDIA_PIN_PACKAGES}
+      Pin: ${NVIDIA_PIN}
       Pin-Priority: 1001
       EOF
 
       retry apt-get update
 
-      EXACT_HEADLESS_DKMS_SPEC="${NVIDIA_HEADLESS_PACKAGE}=${NVIDIA_DRIVER_VERSION}"
-      EXACT_UTILS_SPEC="${NVIDIA_UTILS_PACKAGE}=${NVIDIA_DRIVER_VERSION}"
-      EXACT_DKMS_SPEC="nvidia-dkms-${NVIDIA_DRIVER_BRANCH}=${NVIDIA_DRIVER_VERSION}"
-      EXACT_KERNEL_COMMON_SPEC="nvidia-kernel-common-${NVIDIA_DRIVER_BRANCH}=${NVIDIA_DRIVER_VERSION}"
-      EXACT_KERNEL_SOURCE_SPEC="nvidia-kernel-source-${NVIDIA_DRIVER_BRANCH}=${NVIDIA_DRIVER_VERSION}"
-      EXACT_FIRMWARE_SPEC="nvidia-firmware-${NVIDIA_DRIVER_BRANCH}=${NVIDIA_DRIVER_VERSION}"
-      EXACT_COMPUTE_SPEC="libnvidia-compute-${NVIDIA_DRIVER_BRANCH}=${NVIDIA_DRIVER_VERSION}"
-      EXACT_COMMON_SPEC="libnvidia-common-${NVIDIA_DRIVER_BRANCH}=${NVIDIA_DRIVER_VERSION}"
-      EXACT_EXTRA_SPEC="libnvidia-extra-${NVIDIA_DRIVER_BRANCH}=${NVIDIA_DRIVER_VERSION}"
-      EXACT_GPUCOMP_SPEC="libnvidia-gpucomp-${NVIDIA_DRIVER_BRANCH}=${NVIDIA_DRIVER_VERSION}"
-      EXACT_CFG_SPEC="libnvidia-cfg1-${NVIDIA_DRIVER_BRANCH}=${NVIDIA_DRIVER_VERSION}"
+      # Stop right here, with the fix spelled out, when the pinned build is not on offer:
+      # a typo in an override, or a pin that Ubuntu's archive has since replaced.
+      if [ -n "${NVIDIA_VERSION_SPEC}" ]; then
+        NVIDIA_PROBE_PACKAGE="${NVIDIA_DRIVER_PACKAGES[0]}"
+        NVIDIA_VERSIONS_ON_OFFER="$(apt-cache madison "${NVIDIA_PROBE_PACKAGE}" | awk -F ' *[|] *' '{print $2}' | sort -u)"
+        if ! grep -qxF "${NVIDIA_DRIVER_VERSION}" <<< "${NVIDIA_VERSIONS_ON_OFFER}"; then
+          echo "FATAL: ${NVIDIA_PROBE_PACKAGE} ${NVIDIA_DRIVER_VERSION} is not available (source: ${NVIDIA_DRIVER_SOURCE}). Versions on offer:"
+          echo "${NVIDIA_VERSIONS_ON_OFFER}"
+          exit 1
+        fi
+      fi
+
+      NVIDIA_DRIVER_SPECS=()
+      for package in "${NVIDIA_DRIVER_PACKAGES[@]}"; do
+        NVIDIA_DRIVER_SPECS+=("${package}${NVIDIA_VERSION_SPEC}")
+      done
 
       # The NVIDIA kernel module is built with DKMS against the target kernel chosen above
-      # (the newest installed one). Ubuntu's prebuilt linux-modules-nvidia-580 packages
+      # (the newest installed one). Ubuntu's prebuilt linux-modules-nvidia-* packages
       # track a different branch point than the exact version pinned above, so they are
       # deliberately not used.
       retry apt-get install -y --no-install-recommends \
         build-essential dkms "linux-headers-$KVER"
-      retry apt-get install -y --no-install-recommends \
-        "$EXACT_FIRMWARE_SPEC" \
-        "$EXACT_DKMS_SPEC" \
-        "$EXACT_KERNEL_COMMON_SPEC" \
-        "$EXACT_KERNEL_SOURCE_SPEC" \
-        "$EXACT_COMPUTE_SPEC" \
-        "$EXACT_COMMON_SPEC" \
-        "$EXACT_EXTRA_SPEC" \
-        "$EXACT_GPUCOMP_SPEC" \
-        "$EXACT_CFG_SPEC" \
-        "$EXACT_UTILS_SPEC" \
-        "$EXACT_HEADLESS_DKMS_SPEC"
+      retry apt-get install -y --no-install-recommends "${NVIDIA_DRIVER_SPECS[@]}"
 
       cat >/etc/modules-load.d/nvidia.conf <<'EOF'
       nvidia
@@ -199,42 +285,63 @@ write_files:
       WantedBy=multi-user.target
       EOF
 
-      append_if_missing "nvidia" /etc/initramfs-tools/modules
-      append_if_missing "nvidia_uvm" /etc/initramfs-tools/modules
-      append_if_missing "nvidia_modeset" /etc/initramfs-tools/modules
-      append_if_missing "nvidia_drm" /etc/initramfs-tools/modules
-
       dkms autoinstall -k "$KVER" || true
       depmod -a "$KVER" || true
-      update-initramfs -u -k "$KVER"
+
+      # Preload the modules from the initramfs. The Ubuntu 26.04 cloud image builds it
+      # with dracut; 22.04 and 24.04 use initramfs-tools (and have no dracut command).
+      if command -v dracut >/dev/null 2>&1; then
+        install -m 0755 -d /etc/dracut.conf.d
+        echo 'add_drivers+=" nvidia nvidia_uvm nvidia_modeset nvidia_drm "' > /etc/dracut.conf.d/10-nvidia.conf
+        dracut --force "/boot/initrd.img-${KVER}" "$KVER"
+      else
+        append_if_missing "nvidia" /etc/initramfs-tools/modules
+        append_if_missing "nvidia_uvm" /etc/initramfs-tools/modules
+        append_if_missing "nvidia_modeset" /etc/initramfs-tools/modules
+        append_if_missing "nvidia_drm" /etc/initramfs-tools/modules
+        update-initramfs -u -k "$KVER"
+      fi
       sync
 
-      # CUDA 13.0 runtime libraries + the Nsight-free dev toolkit (native pairing for
-      # driver branch 580). The CUDA apt repo + keyring configured above already provide
-      # these packages; they bring nvcc, headers and dev libraries but not cuda-drivers
-      # (recommends are skipped), so the exact 580 driver pin is preserved.
-      retry apt-get install -y --no-install-recommends "${CUDA_RUNTIME_PACKAGE}" "${CUDA_DEV_PACKAGES[@]}"
+      # CUDA, as far as CUDA_PROFILE asks for it (the release's native pairing for its
+      # driver branch unless overridden). The CUDA apt repo + keyring configured above
+      # already provide these packages; none of them brings cuda-drivers (recommends are
+      # skipped), so the exact driver pin is preserved.
+      CUDA_PACKAGES=()
+      case "${CUDA_PROFILE}" in
+        dev)
+          # Runtime libraries plus the Nsight-free dev toolkit: nvcc, headers, dev
+          # libraries. nvcc needs a host C/C++ toolchain; build-essential is named
+          # explicitly (marked manual) so the autoremove later keeps it.
+          CUDA_PACKAGES=("${CUDA_RUNTIME_PACKAGE}" "${CUDA_DEV_PACKAGES[@]}" build-essential)
+          ;;
+        runtime)
+          CUDA_PACKAGES=("${CUDA_RUNTIME_PACKAGE}")
+          ;;
+      esac
+      if [ "${CUDA_PROFILE}" != "none" ]; then
+        retry apt-get install -y --no-install-recommends "${CUDA_PACKAGES[@]}"
 
-      # nvcc needs a host C/C++ toolchain; install build-essential explicitly (marked
-      # manual) so the autoremove later keeps it for a usable dev image.
-      retry apt-get install -y --no-install-recommends build-essential
-
-      # Put nvcc + CUDA libraries on PATH for interactive/dev sessions.
-      cat >/etc/profile.d/cuda.sh <<'EOF'
-      export PATH=/usr/local/cuda-13.0/bin${PATH:+:${PATH}}
-      export LD_LIBRARY_PATH=/usr/local/cuda-13.0/lib64${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}
+        # Put the CUDA libraries (and nvcc, on the dev profile) on PATH for
+        # interactive sessions.
+        cat >/etc/profile.d/cuda.sh <<EOF
+      export PATH=${CUDA_HOME}/bin\${PATH:+:\${PATH}}
+      export LD_LIBRARY_PATH=${CUDA_HOME}/lib64\${LD_LIBRARY_PATH:+:\${LD_LIBRARY_PATH}}
       EOF
-      chmod 0644 /etc/profile.d/cuda.sh
+        chmod 0644 /etc/profile.d/cuda.sh
+      fi
 
-      install -m 0755 -d /usr/share/keyrings
-      curl -fsSL --retry 5 --retry-connrefused --retry-delay 2 https://nvidia.github.io/libnvidia-container/gpgkey \
-        | gpg --dearmor -o /usr/share/keyrings/nvidia-container-toolkit-keyring.gpg
-      curl -fsSL --retry 5 --retry-connrefused --retry-delay 2 https://nvidia.github.io/libnvidia-container/stable/deb/nvidia-container-toolkit.list \
-        | sed "s#deb https://#deb [signed-by=/usr/share/keyrings/nvidia-container-toolkit-keyring.gpg] https://#g" \
-        > /etc/apt/sources.list.d/nvidia-container-toolkit.list
+      if [ "${CONTAINER_TOOLKIT}" = "true" ]; then
+        install -m 0755 -d /usr/share/keyrings
+        curl -fsSL --retry 5 --retry-connrefused --retry-delay 2 https://nvidia.github.io/libnvidia-container/gpgkey \
+          | gpg --dearmor -o /usr/share/keyrings/nvidia-container-toolkit-keyring.gpg
+        curl -fsSL --retry 5 --retry-connrefused --retry-delay 2 https://nvidia.github.io/libnvidia-container/stable/deb/nvidia-container-toolkit.list \
+          | sed "s#deb https://#deb [signed-by=/usr/share/keyrings/nvidia-container-toolkit-keyring.gpg] https://#g" \
+          > /etc/apt/sources.list.d/nvidia-container-toolkit.list
 
-      retry apt-get update
-      retry apt-get install -y --no-install-recommends nvidia-container-toolkit
+        retry apt-get update
+        retry apt-get install -y --no-install-recommends nvidia-container-toolkit
+      fi
 
       systemctl enable nvidia-modules-load.service
       /usr/local/sbin/load-nvidia-modules.sh || true
@@ -242,15 +349,21 @@ write_files:
       echo "Kernel:" > /root/NVIDIA_OK.txt
       echo "${KVER}" >> /root/NVIDIA_OK.txt
       echo >> /root/NVIDIA_OK.txt
-      dpkg -l | egrep "nvidia-driver|nvidia-headless|nvidia-utils|nvidia-dkms|nvidia-container-toolkit" >> /root/NVIDIA_OK.txt || true
-      nvidia-ctk --version >> /root/NVIDIA_OK.txt || true
-      echo >> /root/NVIDIA_OK.txt
-      echo "CUDA runtime:" >> /root/NVIDIA_OK.txt
-      dpkg -l "${CUDA_RUNTIME_PACKAGE}" >> /root/NVIDIA_OK.txt || true
-      echo >> /root/NVIDIA_OK.txt
-      echo "CUDA dev toolkit:" >> /root/NVIDIA_OK.txt
-      dpkg -l "${CUDA_DEV_PACKAGES[@]}" >> /root/NVIDIA_OK.txt || true
-      /usr/local/cuda-13.0/bin/nvcc --version >> /root/NVIDIA_OK.txt 2>&1 || true
+      dpkg -l | grep -E "nvidia-driver|nvidia-headless|nvidia-utils|nvidia-dkms|libnvidia-compute|nvidia-container-toolkit" >> /root/NVIDIA_OK.txt || true
+      if [ "${CONTAINER_TOOLKIT}" = "true" ]; then
+        nvidia-ctk --version >> /root/NVIDIA_OK.txt || true
+      fi
+      if [ "${CUDA_PROFILE}" != "none" ]; then
+        echo >> /root/NVIDIA_OK.txt
+        echo "CUDA runtime:" >> /root/NVIDIA_OK.txt
+        dpkg -l "${CUDA_RUNTIME_PACKAGE}" >> /root/NVIDIA_OK.txt || true
+      fi
+      if [ "${CUDA_PROFILE}" = "dev" ]; then
+        echo >> /root/NVIDIA_OK.txt
+        echo "CUDA dev toolkit:" >> /root/NVIDIA_OK.txt
+        dpkg -l "${CUDA_DEV_PACKAGES[@]}" >> /root/NVIDIA_OK.txt || true
+        "${CUDA_HOME}/bin/nvcc" --version >> /root/NVIDIA_OK.txt 2>&1 || true
+      fi
 
       # Keep only the kernel the NVIDIA module was built for (marked manual and held
       # above). The kernel metapackages are already gone (re-checked here), so a consumer
@@ -304,21 +417,41 @@ write_files:
       done
       echo "Kernels retained: $(ls -1 /lib/modules | tr '\n' ' ')"
 
-      # Fail the bake loudly if the CUDA 13.0 runtime libraries are missing.
-      CUDART_PATH="$(find /usr -name 'libcudart.so.13*' -print -quit 2>/dev/null || true)"
-      if [ -z "${CUDART_PATH}" ]; then
-        echo "FATAL: libcudart.so.13 not found; CUDA 13.0 runtime install failed"
+      # Fail the bake loudly if the driver's user-space tools are missing. On the unified
+      # packaging no package is named after nvidia-smi, so this is what proves the
+      # package set above still delivers it.
+      if ! NVIDIA_SMI_PATH="$(command -v nvidia-smi)"; then
+        echo "FATAL: nvidia-smi not found; the driver's user-space packages are incomplete"
         exit 1
       fi
-      echo "CUDA 13.0 runtime OK: ${CUDART_PATH}"
+      echo "nvidia-smi OK: ${NVIDIA_SMI_PATH}"
 
-      # Fail the bake loudly if nvcc (CUDA 13.0 dev toolkit) is missing.
-      NVCC_PATH="/usr/local/cuda-13.0/bin/nvcc"
-      if [ ! -x "${NVCC_PATH}" ]; then
-        echo "FATAL: nvcc not found at ${NVCC_PATH}; CUDA 13.0 dev toolkit install failed"
+      # Fail the bake loudly if the CUDA runtime libraries are missing.
+      if [ "${CUDA_PROFILE}" != "none" ]; then
+        CUDART_SONAME="libcudart.so.${CUDA_VERSION%%.*}"
+        CUDART_PATH="$(find /usr -name "${CUDART_SONAME}*" -print -quit 2>/dev/null || true)"
+        if [ -z "${CUDART_PATH}" ]; then
+          echo "FATAL: ${CUDART_SONAME} not found; CUDA ${CUDA_VERSION} runtime install failed"
+          exit 1
+        fi
+        echo "CUDA ${CUDA_VERSION} runtime OK: ${CUDART_PATH}"
+      fi
+
+      # Fail the bake loudly if nvcc (CUDA dev toolkit) is missing.
+      if [ "${CUDA_PROFILE}" = "dev" ]; then
+        NVCC_PATH="${CUDA_HOME}/bin/nvcc"
+        if [ ! -x "${NVCC_PATH}" ]; then
+          echo "FATAL: nvcc not found at ${NVCC_PATH}; CUDA ${CUDA_VERSION} dev toolkit install failed"
+          exit 1
+        fi
+        echo "CUDA ${CUDA_VERSION} dev toolkit OK: $(${NVCC_PATH} --version | awk '/release/ {print}')"
+      fi
+
+      # Fail the bake loudly if the container toolkit was asked for and is missing.
+      if [ "${CONTAINER_TOOLKIT}" = "true" ] && ! command -v nvidia-ctk >/dev/null 2>&1; then
+        echo "FATAL: nvidia-ctk not found; NVIDIA Container Toolkit install failed"
         exit 1
       fi
-      echo "CUDA 13.0 dev toolkit OK: $(${NVCC_PATH} --version | awk '/release/ {print}')"
 
       # Fail the bake loudly if the kernel pin did not take: the target kernel must be
       # installed and bootable, it must be the only kernel left (the cloud image's kernel
@@ -358,10 +491,15 @@ write_files:
       fi
 
       # Zero free space so deleted clusters compress away and qemu-img convert can drop them.
+      # The trim below alone would not do: it only releases whole qcow2 clusters, so the
+      # edges of every freed extent would keep their old contents, and those include
+      # files deleted above on purpose (the SSH host keys). Overwriting the free space
+      # first is what actually removes them from the published disk.
       dd if=/dev/zero of=/EMPTY bs=1M || true
       rm -f /EMPTY
       fstrim -av || true
       sync
+      bake_result "ok"
       poweroff
 
 runcmd:

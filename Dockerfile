@@ -7,10 +7,14 @@
 # Digest-pinned (multi-arch index for 1.36-uclibc): this stage's chown/chmod
 # run over the disk image, so the tag alone must not decide what executes here.
 FROM busybox:1.36-uclibc@sha256:0872fb3a7632ba9d0ae46a8e832a62b30ce83a6f220b8bb52903d9cf477dabe3 AS staging
-COPY out/ubuntu-noble-golden.qcow2 /staging/disk/ubuntu-noble.img
+# Image definition whose baked disk goes into the image (a file name under releases/,
+# without .env). scripts/build-image.sh and CI pass it; noble stays the default so a
+# plain `docker build .` keeps producing the 24.04 image.
+ARG IMAGE_NAME=noble
+COPY out/ubuntu-${IMAGE_NAME}-golden.qcow2 /staging/disk/ubuntu-${IMAGE_NAME}.img
 RUN chown -R 107:107 /staging/disk \
     && chmod 0555 /staging/disk \
-    && chmod 0444 /staging/disk/ubuntu-noble.img
+    && chmod 0444 "/staging/disk/ubuntu-${IMAGE_NAME}.img"
 
 FROM scratch
 # KubeVirt runs qemu as uid 107 inside the launcher pod; 107:107 ownership is

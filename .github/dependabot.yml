@@ -8,7 +8,7 @@ updates:
       interval: weekly
     commit-message:
       prefix: ci
-    # One grouped PR per run so same-repo actions (e.g. codeql-action init/analyze)
+    # One grouped PR per run so same-repo actions (e.g. actions/cache restore/save)
     # bump together instead of failing CI one at a time.
     groups:
       github-actions:
