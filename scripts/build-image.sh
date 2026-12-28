@@ -1,10 +1,25 @@
 #!/usr/bin/env bash
+# Bakes the golden qcow2 for one image definition (releases/<name>.env) and wraps it in
+# the containerDisk image:
+#   ./scripts/build-image.sh [name|version|codename]   e.g. 26.04, 26.04-580, noble
+#   (or UBUNTU_RELEASE=26.04-580)
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
-IMAGE_TAG="${IMAGE_TAG:-ghcr.io/igladun/ubuntu-nvidia-containerdisk:latest}"
+# shellcheck source-path=SCRIPTDIR
+# shellcheck source=lib/release.sh
+. "${SCRIPT_DIR}/lib/release.sh"
+load_release "${1:-${UBUNTU_RELEASE:-noble}}"
+
+# The default release keeps the tag this script always built; the others are tagged
+# like the published images: <version>, or <version>-<variant>.
+default_tag="${IMAGE_TAG_BASE}"
+if [ "${DEFAULT_RELEASE}" = "true" ]; then
+  default_tag="latest"
+fi
+IMAGE_TAG="${IMAGE_TAG:-ghcr.io/igladun/ubuntu-nvidia-containerdisk:${default_tag}}"
 PLATFORM="${PLATFORM:-linux/amd64}"
 PUSH_IMAGE="${PUSH_IMAGE:-false}"
 NO_CACHE="${NO_CACHE:-false}"
@@ -26,13 +41,19 @@ cd "${REPO_ROOT}"
 
 if [ "${SKIP_BAKE}" != "true" ]; then
   echo "[2/3] Baking golden qcow2..."
-  "${SCRIPT_DIR}/bake-image.sh"
+  "${SCRIPT_DIR}/bake-image.sh" "${IMAGE_NAME}"
 else
   echo "[2/3] Skipping qcow2 bake because SKIP_BAKE=true"
 fi
 
+test -f "out/ubuntu-${IMAGE_NAME}-golden.qcow2" || {
+  echo "Missing baked disk: out/ubuntu-${IMAGE_NAME}-golden.qcow2" >&2
+  exit 1
+}
+
 buildx_args=(
   --platform "${PLATFORM}"
+  --build-arg "IMAGE_NAME=${IMAGE_NAME}"
   -t "${IMAGE_TAG}"
 )
 

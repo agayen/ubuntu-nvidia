@@ -2,14 +2,18 @@
 
 ## Supported Versions
 
-This project publishes a rolling container image built from the `main` branch. Only the most
-recently published image is supported with security updates: the weekly scheduled build bakes
-a fresh disk with the current Ubuntu security updates and re-runs the vulnerability gate, and
-the pinned NVIDIA driver is bumped when NVIDIA publishes a security bulletin for the 580 branch.
+This project publishes rolling container images for Ubuntu 22.04, 24.04 and 26.04
+(the image tags are listed below), built from the `main` branch. Only the most recently published image of each release
+is supported with security updates: the weekly scheduled build bakes a fresh disk with the
+current Ubuntu security updates and re-runs the vulnerability gate, and a release's pinned
+NVIDIA driver is bumped when NVIDIA publishes a security bulletin for its driver branch.
 
 | Version | Supported |
 | ------- | --------- |
-| `latest` / `main` (newest digest) | :white_check_mark: |
+| `24.04` / `latest` / `main` (newest digest) | :white_check_mark: |
+| `22.04` (newest digest) | :white_check_mark: |
+| `26.04` (newest digest) | :white_check_mark: |
+| `26.04-580` (newest digest) | :white_check_mark: |
 | `sha-*` builds, `v*` tags, older digests | :x: |
 
 Kernel and driver fixes reach a VM only by pulling a newer image: the kernel is pinned inside
@@ -38,8 +42,8 @@ Every published image ships with:
 - Trivy vulnerability scanning of the baked disk — publishing is blocked on fixable
   CRITICAL/HIGH CVEs in OS packages and bundled binaries. Scoped, auto-expiring exceptions
   would live in [`.trivyignore`](.trivyignore); there are currently none.
-- A weekly driver-freshness check that fails when NVIDIA's apt repo carries a newer 580.x
-  driver than the pinned one (the vulnerability scanner has no advisory data for NVIDIA's
+- A weekly driver-freshness check that fails when NVIDIA's apt repo carries a newer driver
+  on a release's pinned branch (the vulnerability scanner has no advisory data for NVIDIA's
   packages, so this is the only signal).
 - A fresh bake on every scheduled build and on every `v*` tag — the Actions cache is never
   trusted for a release artifact, and a failed scheduled build opens an issue.
@@ -48,7 +52,6 @@ Every published image ships with:
 - The upstream Ubuntu checksum file verified against Canonical's cloud-image signing key, and
   the cloud image verified against that checksum.
 - No SSH host keys, users, passwords or authorized keys baked into the image.
-- CodeQL analysis of the CI workflows and OpenSSF Scorecard monitoring.
 
 Consumers can verify both attestations against the registry; see the
 [README's Security section](README.md#security) for the `gh attestation` commands.

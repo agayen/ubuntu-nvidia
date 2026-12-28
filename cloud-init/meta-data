@@ -1,3 +1,2 @@
-instance-id: ubuntu-noble-nvidia
-local-hostname: ubuntu-noble-nvidia
-
+instance-id: ubuntu-@@UBUNTU_CODENAME@@-nvidia
+local-hostname: ubuntu-@@UBUNTU_CODENAME@@-nvidia

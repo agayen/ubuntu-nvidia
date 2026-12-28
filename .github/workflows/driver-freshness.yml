@@ -3,7 +3,8 @@ name: Driver Freshness
 # The vulnerability gate has no advisory data for the NVIDIA driver packages (they
 # come from NVIDIA's own apt repo, not Ubuntu's archive) and Dependabot cannot read
 # an apt version pin, so this is the only signal that the pinned driver has fallen
-# behind. It goes red for any newer 580.x build, not only security releases; the
+# behind. It goes red for any newer build on a release's pinned driver branch
+# (releases/<codename>.env), not only security releases; the
 # NVIDIA security bulletins (https://www.nvidia.com/en-us/security/) decide how
 # urgent the bump is.
 on:
@@ -27,36 +28,80 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Compare the pinned driver with the newest build in NVIDIA's repo
-        env:
-          REPO_INDEX: https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/Packages.gz
+      - name: Compare each image's pinned driver with the newest build in its repo
         run: |
           set -euo pipefail
-          pinned="$(sed -nE 's/^ *NVIDIA_DRIVER_VERSION=([^ ]+) *$/\1/p' cloud-init/user-data | head -n 1)"
-          branch="$(sed -nE 's/^ *NVIDIA_DRIVER_BRANCH=([0-9]+) *$/\1/p' cloud-init/user-data | head -n 1)"
-          if [ -z "$pinned" ] || [ -z "$branch" ]; then
-            echo "Could not read NVIDIA_DRIVER_VERSION / NVIDIA_DRIVER_BRANCH from cloud-init/user-data" >&2
-            exit 1
-          fi
-          curl -fsSL --retry 5 --retry-connrefused --retry-delay 2 -o Packages.gz "$REPO_INDEX"
-          latest=""
-          while IFS= read -r version; do
-            if [ -z "$latest" ] || dpkg --compare-versions "$version" gt "$latest"; then
-              latest="$version"
+          value() { sed -nE "s/^$2=(.*)\$/\1/p" "$1" | head -n 1; }
+          # versions <package>: the versions of a package in the Packages index on stdin.
+          versions() { awk -v pkg="$1" '$0 == ("Package: " pkg) {found = 1; next} found && /^Version:/ {print $2; found = 0}'; }
+          fetch() { curl -fsSL --retry 5 --retry-connrefused --retry-delay 2 "$1"; }
+          stale=0
+          echo "## NVIDIA driver freshness" >> "$GITHUB_STEP_SUMMARY"
+          for file in releases/*.env; do
+            image="$(basename "$file" .env)"
+            codename="$(value "$file" UBUNTU_CODENAME)"
+            source="$(value "$file" NVIDIA_DRIVER_SOURCE)"
+            distro="$(value "$file" NVIDIA_REPO_DISTRO)"
+            packaging="$(value "$file" NVIDIA_PACKAGING)"
+            pinned="$(value "$file" NVIDIA_DRIVER_VERSION)"
+            # The branch is the first component of the version (580 for 580.178.04-1ubuntu1).
+            branch="${pinned%%.*}"
+            if [ -z "$codename" ] || [ -z "$source" ] || [ -z "$distro" ] || [ -z "$packaging" ] || [ -z "$pinned" ]; then
+              echo "Could not read the driver settings from $file" >&2
+              exit 1
             fi
-          done < <(gzip -dc Packages.gz | awk -v pkg="nvidia-headless-${branch}" '$0 == ("Package: " pkg) {found = 1; next} found && /^Version:/ {print $2; found = 0}')
-          if [ -z "$latest" ]; then
-            echo "No nvidia-headless-${branch} package found in the NVIDIA repo index" >&2
-            exit 1
-          fi
-          {
-            echo "## NVIDIA driver freshness"
-            echo ""
-            echo "- Pinned in cloud-init/user-data: \`$pinned\`"
-            echo "- Newest ${branch}.x build in NVIDIA's ubuntu2404 repo: \`$latest\`"
-          } >> "$GITHUB_STEP_SUMMARY"
-          if dpkg --compare-versions "$pinned" lt "$latest"; then
-            echo "::error::Pinned driver $pinned is older than $latest. Check NVIDIA's security bulletins and bump NVIDIA_DRIVER_VERSION in cloud-init/user-data."
-            exit 1
-          fi
-          echo "Pinned driver $pinned is the newest ${branch}.x build in the repo ($latest)."
+            case "$source" in
+              ubuntu-archive)
+                # Ubuntu's own driver packages: always branch-suffixed, spread over the
+                # release, updates and security pockets.
+                package="nvidia-headless-${branch}"
+                where="Ubuntu's ${codename} archive"
+                candidates="$(for pocket in "$codename" "${codename}-updates" "${codename}-security"; do
+                  for component in restricted multiverse; do
+                    fetch "https://archive.ubuntu.com/ubuntu/dists/${pocket}/${component}/binary-amd64/Packages.xz" | xz -dc | versions "$package"
+                  done
+                done)"
+                ;;
+              nvidia-repo)
+                # branch-suffixed repos name the package after the branch; unified repos
+                # keep every branch under one name, so the branch is matched on the version.
+                case "$packaging" in
+                  branch-suffixed) package="nvidia-headless-${branch}" ;;
+                  unified) package="nvidia-headless-open" ;;
+                  *) echo "$file: unknown NVIDIA_PACKAGING '$packaging'" >&2; exit 1 ;;
+                esac
+                where="NVIDIA's ${distro} repo"
+                candidates="$(fetch "https://developer.download.nvidia.com/compute/cuda/repos/${distro}/x86_64/Packages.gz" | gzip -dc | versions "$package")"
+                ;;
+              *) echo "$file: unknown NVIDIA_DRIVER_SOURCE '$source'" >&2; exit 1 ;;
+            esac
+            latest=""
+            while IFS= read -r version; do
+              case "$version" in
+                "${branch}".*) ;;
+                *) continue ;;
+              esac
+              if [ -z "$latest" ] || dpkg --compare-versions "$version" gt "$latest"; then
+                latest="$version"
+              fi
+            done <<< "$candidates"
+            if [ -z "$latest" ]; then
+              echo "No ${branch}.x build of ${package} found in ${where}" >&2
+              exit 1
+            fi
+            {
+              echo ""
+              echo "### ${image}"
+              echo "- Pinned in ${file}: \`$pinned\`"
+              echo "- Newest ${branch}.x build of ${package} in ${where}: \`$latest\`"
+            } >> "$GITHUB_STEP_SUMMARY"
+            if [ "$pinned" = "$branch" ]; then
+              echo "${image}: not pinned to a build; it takes the newest ${branch}.x at each bake (now $latest)."
+            elif dpkg --compare-versions "$pinned" lt "$latest"; then
+              echo "::error file=${file}::Pinned driver $pinned is older than $latest in ${where}. Bump NVIDIA_DRIVER_VERSION in ${file}."
+              stale=1
+            else
+              echo "${image}: pinned driver $pinned is the newest ${branch}.x build in ${where} ($latest)."
+            fi
+          done
+          exit "$stale"
